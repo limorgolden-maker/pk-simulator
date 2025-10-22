@@ -1,0 +1,221 @@
+import streamlit as st
+import numpy as np
+import matplotlib.pyplot as plt
+
+st.set_page_config(page_title="Pharmacokinetic Simulator v4", layout="wide")
+
+st.title("💊 Pharmacokinetic Simulator — Teaching Edition (v4)")
+st.write("""
+This interactive simulator helps you explore **pharmacokinetic principles** across different drugs and regimens.
+You can visualize **Cmax, Tmax, AUC, steady state**, and optionally overlay a **therapeutic range** band.
+Use the sidebar to adjust parameters and observe how concentration–time curves change.
+""")
+
+# -------------------------------
+# Preset drug data
+# -------------------------------
+drug_presets = {
+    "Custom": {"Vd": 20, "CL": 2, "ka": 1.0, "F": 1.0, "TR_low": None, "TR_high": None},
+    "Gentamicin": {"Vd": 18, "CL": 4.5, "ka": 1.0, "F": 1.0, "TR_low": 5, "TR_high": 10},
+    "Digoxin": {"Vd": 500, "CL": 7, "ka": 0.5, "F": 0.75, "TR_low": 0.8, "TR_high": 2.0},
+    "Theophylline": {"Vd": 35, "CL": 3.0, "ka": 0.9, "F": 1.0, "TR_low": 10, "TR_high": 20},
+    "Amoxicillin": {"Vd": 25, "CL": 15, "ka": 1.2, "F": 0.9, "TR_low": None, "TR_high": None},
+}
+
+# -------------------------------
+# Sidebar inputs
+# -------------------------------
+st.sidebar.header("Simulation Controls")
+
+drug = st.sidebar.selectbox("Select Drug", list(drug_presets.keys()))
+params = drug_presets[drug]
+
+route = st.sidebar.selectbox("Route", ["IV bolus", "Oral (first-order)", "IV infusion (short)", "IV infusion (continuous)"])
+dose = st.sidebar.number_input("Dose (mg)", value=100.0, step=10.0)
+tau = st.sidebar.number_input("Dosing interval (hr)", value=8.0, step=1.0)
+n_doses = st.sidebar.slider("Number of doses", 1, 20, 5)
+
+Vd1 = st.sidebar.number_input("Vd (L)", value=params["Vd"])
+CL1 = st.sidebar.number_input("CL (L/hr)", value=params["CL"])
+ka1 = st.sidebar.number_input("ka (1/hr)", value=params["ka"])
+F1 = st.sidebar.slider("Bioavailability (F)", 0.0, 1.0, params["F"])
+
+compare = st.sidebar.checkbox("Compare with altered regimen (e.g., renal impairment)?")
+
+if compare:
+    st.sidebar.markdown("### Altered Regimen Parameters")
+    CL2 = st.sidebar.number_input("CL₂ (L/hr)", value=CL1 / 2.0)
+    Vd2 = st.sidebar.number_input("Vd₂ (L)", value=Vd1)
+    ka2 = st.sidebar.number_input("ka₂ (1/hr)", value=ka1)
+    F2 = st.sidebar.slider("F₂", 0.0, 1.0, F1)
+else:
+    CL2 = Vd2 = ka2 = F2 = None
+
+# -------------------------------
+# Advanced visualization options
+# -------------------------------
+st.sidebar.markdown("---")
+st.sidebar.header("Visualization Options")
+log_scale = st.sidebar.checkbox("Use log scale for concentration", value=False)
+show_trange = st.sidebar.checkbox("Show therapeutic range", value=True if params["TR_low"] else False)
+
+if show_trange:
+    TR_low = st.sidebar.number_input("Therapeutic range (lower, mg/L)", value=params["TR_low"] or 0.0)
+    TR_high = st.sidebar.number_input("Therapeutic range (upper, mg/L)", value=params["TR_high"] or 0.0)
+else:
+    TR_low = TR_high = None
+
+# -------------------------------
+# PK model functions
+# -------------------------------
+def iv_bolus(t, D, Vd, k, tau, n_doses):
+    C = np.zeros_like(t)
+    for n in range(n_doses):
+        tn = t - n * tau
+        C += np.where(tn >= 0, (D / Vd) * np.exp(-k * tn), 0)
+    return C
+
+def oral_dose(t, D, F, ka, Vd, k, tau, n_doses):
+    C = np.zeros_like(t)
+    for n in range(n_doses):
+        tn = t - n * tau
+        C += np.where(
+            tn >= 0,
+            (F * D * ka / (Vd * (ka - k))) * (np.exp(-k * tn) - np.exp(-ka * tn)),
+            0,
+        )
+    return C
+
+def iv_infusion_short(t, D, Vd, k, infusion_time, tau, n_doses):
+    R = D / infusion_time
+    C = np.zeros_like(t)
+    for n in range(n_doses):
+        tn = t - n * tau
+        during = np.where((tn >= 0) & (tn <= infusion_time),
+                          R / (Vd * k) * (1 - np.exp(-k * tn)), 0)
+        after = np.where(tn > infusion_time,
+                         R / (Vd * k) * (1 - np.exp(-k * infusion_time)) * np.exp(-k * (tn - infusion_time)), 0)
+        C += during + after
+    return C
+
+def iv_infusion_continuous(t, R, Vd, k):
+    return R / (Vd * k) * (1 - np.exp(-k * t))
+
+# -------------------------------
+# Simulation core
+# -------------------------------
+t_end = n_doses * tau
+t = np.linspace(0, t_end, 1000)
+
+def simulate(route, D, F, ka, Vd, CL, tau, n_doses):
+    k = CL / Vd
+    if route == "IV bolus":
+        return iv_bolus(t, D, Vd, k, tau, n_doses), k
+    elif route == "Oral (first-order)":
+        return oral_dose(t, D, F, ka, Vd, k, tau, n_doses), k
+    elif route == "IV infusion (short)":
+        return iv_infusion_short(t, D, Vd, k, infusion_time=1, tau=tau, n_doses=n_doses), k
+    elif route == "IV infusion (continuous)":
+        R = D / tau
+        return iv_infusion_continuous(t, R, Vd, k), k
+
+C1, k1 = simulate(route, dose, F1, ka1, Vd1, CL1, tau, n_doses)
+if compare:
+    C2, k2 = simulate(route, dose, F2, ka2, Vd2, CL2, tau, n_doses)
+else:
+    C2 = None
+
+# -------------------------------
+# PK metrics
+# -------------------------------
+def pk_metrics(t, C):
+    Cmax = np.max(C)
+    Tmax = t[np.argmax(C)]
+    AUC = np.trapz(C, t)
+    Cmin = np.min(C[-int(len(t)/n_doses):]) if len(t) > 0 else np.min(C)
+    return Cmax, Tmax, AUC, Cmin
+
+Cmax1, Tmax1, AUC1, Cmin1 = pk_metrics(t, C1)
+if compare:
+    Cmax2, Tmax2, AUC2, Cmin2 = pk_metrics(t, C2)
+else:
+    Cmax2 = Tmax2 = AUC2 = Cmin2 = None
+
+# -------------------------------
+# Plotting
+# -------------------------------
+fig, ax = plt.subplots(figsize=(9, 5))
+ax.plot(t, C1, lw=2, color="tab:blue", label="Primary Regimen")
+if compare:
+    ax.plot(t, C2, lw=2, color="tab:red", linestyle="--", label="Altered Regimen")
+
+# Markers
+ax.plot(Tmax1, Cmax1, "o", color="blue")
+ax.text(Tmax1, Cmax1, f"  Cmax={Cmax1:.2f}", color="blue", va="bottom", fontsize=9)
+
+# Steady-state reference
+ax.axhline(y=C1[-1], color="gray", linestyle=":", label="Approx. Steady-State")
+
+# Therapeutic range band
+if show_trange and TR_low and TR_high:
+    ax.fill_between(t, TR_low, TR_high, color="green", alpha=0.1, label="Therapeutic Range")
+
+# Log/linear scaling
+ax.set_yscale("log" if log_scale else "linear")
+ax.set_xlabel("Time (hours)")
+ax.set_ylabel("Plasma Concentration (mg/L)")
+ax.set_title(f"{drug}: {route} Profile")
+ax.legend()
+ax.grid(True, which="both", linestyle="--", alpha=0.5)
+st.pyplot(fig)
+
+# -------------------------------
+# Educational output
+# -------------------------------
+t_half1 = np.log(2) / k1
+st.subheader("📘 Pharmacokinetic Summary")
+st.markdown(f"""
+### Primary Regimen
+- **Elimination rate constant (k):** {k1:.3f} hr⁻¹  
+- **Half-life (t½):** {t_half1:.2f} hr  
+- **Cmax:** {Cmax1:.2f} mg/L at {Tmax1:.1f} hr  
+- **Cmin:** {Cmin1:.2f} mg/L  
+- **AUC₀–ₜ:** {AUC1:.2f} mg·h/L  
+- **Steady state:** ≈ {4*t_half1:.1f} hr
+""")
+
+if compare:
+    t_half2 = np.log(2) / k2
+    st.markdown(f"""
+### Altered Regimen (e.g., renal impairment)
+- **k:** {k2:.3f} hr⁻¹  
+- **t½:** {t_half2:.2f} hr  
+- **Cmax:** {Cmax2:.2f} mg/L  
+- **AUC:** {AUC2:.2f} mg·h/L  
+- **Steady-state:** ≈ {4*t_half2:.1f} hr  
+""")
+    st.info("The red dashed curve shows the effect of reduced clearance: prolonged half-life, higher AUC, and delayed steady state.")
+
+st.subheader("🧠 Interpretation Tips")
+if route == "Oral (first-order)":
+    st.write(f"""
+    - **Tmax** depends on both **ka ({ka1:.2f} hr⁻¹)** and **k ({k1:.2f} hr⁻¹)**.
+      When ka ≈ k, absorption and elimination overlap, flattening the peak.
+    - **AUC** is proportional to **F × Dose / CL**.
+    """)
+elif "infusion" in route:
+    st.write("""
+    - During infusion, concentration rises toward a plateau (steady state).
+    - At steady state, **Rate_in = Rate_out**, and **Css = R / CL**.
+    """)
+else:
+    st.write("""
+    - IV bolus produces immediate peak followed by exponential decay.
+    - Decreasing clearance raises AUC and prolongs the elimination phase.
+    """)
+
+if show_trange and TR_low and TR_high:
+    st.success(f"The shaded green area represents the therapeutic window ({TR_low}–{TR_high} mg/L). Concentrations above may cause toxicity; below may be subtherapeutic.")
+
+st.markdown("---")
+st.markdown("💡 *Try toggling between linear and log scales to emphasize elimination kinetics and steady-state accumulation.*")
